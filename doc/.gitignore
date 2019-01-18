@@ -1,0 +1,9 @@
+*.info
+*.html
+*.pdf
+*t2p
+/fdl.texi
+/version.texi
+/stamp-vti
+/gendocs_template
+/gendocs_template_min

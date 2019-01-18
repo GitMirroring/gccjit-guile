@@ -1,0 +1,1043 @@
+\input texinfo @c -*-texinfo-*-
+@c %**start of header
+@setfilename gccjit-guile.info
+@include version.texi
+@settitle gccjit-Guile @value{VERSION}
+
+@defcodeindex op
+@syncodeindex op cp
+@c %**end of header
+
+@copying
+This manual is for gccjit-Guile (version @value{VERSION}, @value{UPDATED}),
+a GNU Guile Scheme programming interface to libgccjit.
+
+Copyright @copyright{} 2019 Marc Nieper-Wi@ss{}kirchen
+
+@quotation
+Permission is granted to copy, distribute and/or modify this document
+under the terms of the GNU Free Documentation License, Version 1.3 or
+any later version published by the Free Software Foundation; with no
+Invariant Sections, with no Front-Cover Texts, and with no Back-Cover
+Texts.  A copy of the license is included in the section entitled
+``GNU Free Documentation License''.
+@end quotation
+@end copying
+
+@dircategory Software development
+@direntry
+* gccjit-Guile: (gccjit-guile).  Guile bindings for libgccjit.
+@end direntry
+
+@titlepage
+@title gccjit-Guile
+@subtitle for version @value{VERSION}, @value{UPDATED}
+@author Marc Nieper-Wi@ss{}kirchen (@email{marc@@nieper-wisskirchen.de})
+@page
+@vskip 0pt plus 1filll
+@insertcopying
+@end titlepage
+
+@contents
+
+@ifnottex
+@node Top
+@top gccjit-Guile
+
+This manual is for gccjit-Guile (version @value{VERSION}, @value{UPDATED}),
+Guile bindings for libgccjit.
+@end ifnottex
+
+@menu
+* Overview::            General purpose and information.
+* Guile bindings for libgccjit:: Guile bindings for libgccjit.
+* Reporting bugs::      Sending bug reports and feature suggestions.
+* GNU Free Documentation License:: Copying and sharing this documentation.
+* Procedure index::     Index of procedures.
+* Concept index::	Index of concepts.
+@end menu
+
+
+@node Overview
+@chapter Overview
+
+@cindex overview
+
+The @command{gccjit-guile} library
+(@url{https://www.nongnu.org/gccjit-guile/}) is a GNU Guile Scheme
+programming interface to libgccjit.
+
+@node Guile bindings for libgccjit
+@chapter Guile bindings for libgccjit
+
+@node Compilation contexts
+@section Compilation contexts
+@cindex compilation contexts
+
+A @dfn{compilation context} encapsulates the state of an compilation.
+
+You can set up options on it, and add types, functions and code.
+Invoking @code{jit-context-compile} on it gives you a @dfn{compilation
+result}.
+
+@node Lifetime-management
+@subsection Lifetime-management
+
+@deffn {Scheme Procedure} jit-make-context
+@deffnx {C Function} scm_jit_make_context
+Create a new compilation context, which is independent of any others
+that may be present within this process.
+@end deffn
+
+@deffn {Scheme Procedure} jit-make-child-context context
+@deffnx {C Function} scm_jit_make_child_context (context)
+Create a child compilation context that inherits a copy of all
+option-settings from the parent @var{context}.
+
+The child can reference objects created within the parent, but not
+vice-versa.
+
+If you use a function from a parent context within a child context,
+you have to compile the parent context before you can compile the
+child context.
+
+If you use a function from a parent context within a child context,
+you have to compile the parent context before you can compile the
+child context, and the result of the parent context must
+outlive the result of the child context.
+
+This allows caching of shared initializations.  For example, you could
+create types and declarations of global functions in a parent context
+once within a process, and then create child contexts whenever a
+function or loop becomes hot.  Each such child context can be used for
+JIT-compiling just one function or loop, but can reference types and
+helper functions created within the parent context.
+
+Contexts can be arbitrarily nested, provided the above rules are
+followed, but it’s probably not worth going above 2 or 3 levels, and
+there will likely be a performance hit for such nesting.
+@end deffn
+
+@node Thread-safety
+@subsection Thread-safety
+
+Compilation contexts created via @code{jit-make-context} are
+independent from each other; only one thread may use a given context
+at once, but multiple threads could each have their own contexts
+without needing locks.
+
+Contexts created via @code{jit-make-child-context} are related
+to their parent context.  They can be partitioned by their ultimate
+ancestor into independent ``family trees''. Only one thread within a
+process may use a given ``family tree'' of such contexts at once, and if
+you're using multiple threads you should provide your own locking
+around entire such context partitions.
+
+@node Error-handling
+@subsection Error-handling
+
+Various kinds of errors are possible when using the API, such as
+mismatched types in an assignment. You can only compile and get code
+from a context if no errors occur.
+
+Errors are printed on stderr and can be queried using
+@code{jit-context-first_error}.
+
+They typically contain the name of the API entrypoint where the error
+occurred, and pertinent information on the problem.
+
+@deffn {Scheme procedure} jit-context-first-error context
+@deffnx {C procedure} scm_jit-context_first_error (context)
+Return the last error message that occurred on @var{context}, or
+@code{#f} if no errors occured.
+@end deffn
+
+@node Debugging
+@subsection Debugging
+
+@deffn {Scheme procedure} jit-context-dump-to-file context path update-locations?
+@deffnx {C procedure} scm_jit_context_dump_to_file (context, path, update-locations_p)
+To help with debugging, dump a C-like representation to the given
+path, describing what's been set up on the context.
+
+If ``update_locations'' is true, then also set up location information
+throughout the context, pointing at the dump file as if it were a
+source file. This may be of use in conjunction with
+@code{jit-context-set-debug-info?!} to allow stepping through the code
+in a debugger.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-dump-reproducer-to-file context path
+@deffnx {C procedure} scm_jit_context_dump_reproducer_to_file (context, path)
+Write C source code into @var{path} that can be compiled into a
+self-contained executable (i.e. with @samp{libgccjit} as the only
+dependency).  The generated code will attempt to replay the API calls
+that have been made into the given context.
+
+This may be useful when debugging the library or client code, for
+reducing a complicated recipe for reproducing a bug into a simpler
+form. For example, consider client code that parses some source file
+into some internal representation, and then walks this IR, calling
+into @samp{libgccjit}. If this encounters a bug, a call to
+@code{jit-context-dump-reproducer-to-file} will write out C code for a
+much simpler executable that performs the equivalent calls into
+@samp{libgccjit}, without needing the client code and its data.
+
+Typically you need to supply @option{-Wno-unused-variable} when
+compiling the generated file (since the result of each API call is
+assigned to a unique variable within the generated C source, and not
+all are necessarily then used).
+@end deffn
+
+@node Options
+@subsection Options
+
+@node String options
+@subsubsection String options
+
+@deffn {Scheme procedure} jit-context-set-program-name! context value
+@deffnx {C procedure} scm_jit_context_set_program-name_x (context, value)
+Set the name of the program, for use as a prefix when printing error
+messages to stderr. If @code{#f}, or default, @samp{libgccjit.so} is used.
+@end deffn
+
+@node Boolean options
+@subsubsection Boolean options
+
+@deffn {Scheme procedure} jit-context-set-debug-info?! context value
+@deffnx {C procedure} scm_jit_context_set_debug_info_p_x (context, value)
+If @var{value} is @code{#t}, @code{jit-context-compile} will attempt to do
+the right thing so that if you attach a debugger to the process, it
+will be able to inspect variables and step through your code.
+
+Note that you can't step through code unless you set up source
+location information for the code (by creating and passing in
+location objects).
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-dump-initial-tree?! context value
+@deffnx {C procedure} scm_jit_context_set_dump_initial_tree_p_x (context, value)
+If @var{value} is @code{#t}, @code{jit-context-compile} will dump its
+initial tree representation of your code to stderr (before any
+optimizations).
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-dump-initial-gimple?! context value
+@deffnx {C procedure} scm_jit_context_set_dump_initial_gimple_p_x (context, value)
+If @var{value} is @code{#t}, @code{jit-context-compile} will dump the
+GIMPLE representation of your code to stderr (before any
+optimizations).
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-dump-generated-code?! context value
+@deffnx {C procedure} scm_jit_context_set_dump_generated_code_p_x (context, value)
+If @var{value} is @code{#t}, @code{jit-context-compile} will dump the
+final generated code to stderr, in the form of assembly language.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-dump-summary?! context value
+@deffnx {C procedure} scm_jit_context_set_dump_summary_p_x (context, value)
+If @var{value} is true, @code{jit-context-compile} will print
+information to stderr on the actions it is performing.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-dump-everything?! context value
+@deffnx {C procedure} scm_jit_context_set_dump_everything_p_x (context, value)
+If @var{value} is @code{#t}, @code{jit-context-compile} will dump
+copious amount of information on what it's doing to various files
+within a temporary directory.  Use
+@code{jit-context-set-keep-intermediates?!} (see below) to see the
+results.  The files are intended to be human-readable, but the exact
+files and their formats are subject to change.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-self-check-gc?! context value
+@deffnx {C procedure} scm_jit_context_set_self_check_gc_p_x (context, value)
+If @var{value} is @code{#t}, libgccjit will aggressively run its
+garbage collector, to shake out bugs (greatly slowing down the
+compile).  This is likely to only be of interest to developers of that
+library.  It is used when running the selftest suite.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-keep-intermediates?! context value
+@deffnx {C procedure} scm_jit_context_set_keep_intermediates_p_x (context, value)
+If @var{value} is @code{#t}, the compilation context will not clean up
+intermediate files written to the filesystem, and will display their
+location on stderr.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-allow-unreachable-blocks?! context value
+@deffnx {C procedure} scm_jit_context_set_allow_unreachable_blocks_p_x (context, value)
+By default, libgccjit will issue an error about unreachable blocks
+within a function.
+
+This entrypoint can be used to disable that error.
+
+This entrypoint was added in @code{LIBGCCJIT_ABI_2}; you can test for
+its presence using @code{defined?
+jit-context-set-allow-unreachable-blocks?!}.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-set-use-external-driver?! context value
+@deffnx {C procedure} scm_jit_context_set_use_external_driver_p_x (SCM context, SCM value);
+libgccjit internally generates assembler, and uses driver code for
+converting it to other formats (e.g. shared libraries).
+
+By default, libgccjit will use an embedded copy of the driver code.
+
+This option can be used to instead invoke an external driver
+executable as a subprocess.
+
+This entrypoint was added in @code{LIBGCCJIT_ABI_5}; you can test for
+its presence using @code{defined?
+jit-context-set-use-external-driver?!}.
+@end deffn
+
+@node Integer options
+@subsubsection Integer options
+
+@deffn {Scheme procedure} jit-context-set-optimization-level! context value
+@deffnx {C procedure} scm_jit_context_set_optimization_level_x (context, value)
+Set how much to optimize the code.
+
+Valid values are 0--3, corresponding to GCC's command-line options
+@option{-O0} through @option{-O3}.
+
+The default value is 0 (unoptimized).
+@end deffn
+
+@node Additional command-line options
+@subsubsection Additional command-line options
+
+@deffn {Scheme procedure} jit-context-add-command-line-option! context option_name
+@deffnx {C procedure} scm_jit_context_add_command_line_option_x (context, option_name)
+Add an arbitrary gcc command-line option to the context, for use by
+@code{jit-context-compile} and @code{jit-context-compile-to-file}.
+
+Extra options added by @code{jit-context-add-command-line-option!} are
+applied after the regular options above, potentially overriding
+them. Options from parent contexts are inherited by child contexts;
+options from the parent are applied before those from the child.
+
+Note that only some options are likely to be meaningful; there is no
+frontend within libgccjit, so typically only those affecting
+optimization and code-generation are likely to be useful.
+
+This entrypoint was added in @code{LIBGCCJIT_ABI_1}; you can test for
+its presence using @code{defined?
+jit-context-add-command-line-option!}.
+@end deffn
+
+@node Objects
+@section Objects
+
+Almost every entity in the API (with the exception of compilation
+contexts and results) is a contextual @dfn{object}.
+
+@deffn {Scheme procedure} jit-object-context object
+@deffnx {C procedure} scm_jit_object_context (object)
+Return the context of @var{object}.
+@end deffn
+
+@deffn {Scheme procedure} jit-object-debug-string object
+@deffnx {C procedure} scm_jit_object_debug_string (object)
+Generate a human-readable description for the given object.
+@end deffn
+
+@node Types
+@section Types
+
+@deffn {Scheme procedure} jit-type->object type
+@deffnx {C procedure} scm_jit_type_to_object (type)
+Upcast a type to an object.
+@end deffn
+
+@node Standard types
+@subsection Standard types
+
+@deffn {Scheme procedure} jit-context-type-void context
+@deffnx {C procedure} scm_jit_context_type_void (context)
+Access C's @code{void} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-void-ptr context
+@deffnx {C procedure} scm_jit_context_type_void_ptr (context)
+Access C's @code{void *} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-bool context
+@deffnx {C procedure} scm_jit_context_type_bool (context)
+Access C99's @code{_Bool} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-char context
+@deffnx {C procedure} scm_jit_context_type_char (context)
+Access C's @code{char} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-signed-char context
+@deffnx {C procedure} scm_jit_context_type_signed_char (context)
+Access C's @code{signed char} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-unsigned-char context
+@deffnx {C procedure} scm_jit_context_type_unsigned_char (context)
+Access C's @code{unsigned char} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-short context
+@deffnx {C procedure} scm_jit_context_type_short (context)
+Access C's @code{short} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-unsigned-short context
+@deffnx {C procedure} scm_jit_context_type_unsigned_short (context)
+Access C's @code{unsigned short} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-int context
+@deffnx {C procedure} scm_jit_context_type_int (context)
+Access C's @code{int} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-unsigned_int context
+@deffnx {C procedure} scm_jit_context_type_unsigned_it (context)
+Access C's @code{unsigned int} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-long context
+@deffnx {C procedure} scm_jit_context_type_long (context)
+Access C's @code{long} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-unsigned-long context
+@deffnx {C procedure} scm_jit_context_type_unsigned_long (context)
+Access C's @code{unsigned long} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-long-long context
+@deffnx {C procedure} scm_jit_context_type_long_long (context)
+Access C's @code{long long} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-unsigned-long-long context
+@deffnx {C procedure} scm_jit_context_type_unsigned_long_long (context)
+Access C's @code{unsigned long long} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-float context
+@deffnx {C procedure} scm_jit_context_type_float (context)
+Access C's @code{float} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-double context
+@deffnx {C procedure} scm_jit_context_type_double (context)
+Access C's @code{double} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-long-double context
+@deffnx {C procedure} scm_jit_context_type_long_double (context)
+Access C's @code{long double} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-const-char-ptr context
+@deffnx {C procedure} scm_jit_context_type_const_char_ptr (context)
+Access C's @code{const char *} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-size-t context
+@deffnx {C procedure} scm_jit_context_type_size_t (context)
+Access C's @code{size_t} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-file-ptr context
+@deffnx {C procedure} scm_jit_context_type_file_ptr (context)
+Access C's @code{FILE *} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-complex-float context
+@deffnx {C procedure} scm_jit_context_type_complex_float (context)
+Access C99's @code{_Complex float} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-complex-double context
+@deffnx {C procedure} scm_jit_context_type_complex_double (context)
+Access C99's @code{_Complex double} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-type-complex-long-double context
+@deffnx {C procedure} scm_jit_context_type_complex_long_double (context)
+Access C99's @code{_Complex long double} type.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-int-type context bytes signed?
+@deffnx {C procedure} scm_jit_context_int_type (context, bytes, signed_p)
+Access the integer type of the given size.
+@end deffn
+
+@node Pointers
+@subsection Pointers, const, and volatile types
+
+@deffn {Scheme procedure} jit-type-pointer type
+@deffnx {C procedure} scm_jit_type_pointer (type)
+@end deffn
+
+@deffn {Scheme procedure} jit-type-const type
+@deffnx {C procedure} scm_jit_type_const (type)
+@end deffn
+
+@deffn {Scheme procedure} jit-type-volatile type
+@deffnx {C procedure} scm_jit_type_volatile (type)
+@end deffn
+
+@deffn {Scheme procedure} jit-type-aligned type alignment-in-bytes
+@deffnx {C procedure} scm_jit_type_aligned (type, alignment_in_bytes)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-array-type context location element-type num-elements
+@deffnx {C procedure} scm_jit_context_make_array_type (context, location, element_type, num_elements)
+@end deffn
+
+@node Vector types
+@subsection Vector types
+
+@deffn {Scheme procedure} jit-type-vector type num-units
+@deffnx {C procedure} scm_jit_type_vector (type, num_units)
+@end deffn
+
+@node Structures and unions
+@subsection Structures and unions
+
+@deffn {Scheme procedure} jit-context-make-field context location type name
+@deffnx {C procedure} scm_jit_context_make_field (context, location, type, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-struct-type context location name fields
+@deffnx {C procedure} scm_jit_context_make_struct_type (context, location, fields)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-opaque-struct context location name
+@deffnx {C procedure} scm_jit_context_make_opaque_struct (context, location, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-struct-set-fields! struct-type location fields
+@deffnx {C procedure} scm_jit_context_struct_set_fields_x (struct_type, location, fields)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-union-type context location name fields
+@deffnx {C procedure} scm_jit_context_make_union_type (context, location, name, fields)
+@end deffn
+
+@node Expressions
+@section Expressins
+
+@node Rvalues
+@subsection Rvalues
+
+@node Simple expressions
+@subsubsection Simple expressions
+
+@deffn {Scheme procedure} jit-context-make-int context numeric-type value
+@deffnx {C procedure} scm_jit_context_make_int (context, numeric_type, value)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-long context numeric-type value
+@deffnx {C procedure} scm_jit_context_make_long (context, numeric_type, value)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-zero context numeric-type
+@deffnx {C procedure} scm_jit_context_zero (context, numeric_type)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-one context numeric-type
+@deffnx {C procedure} scm_jit_context_one (context, numeric_type)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-double context numeric-type value
+@deffnx {C procedure} scm_jit_context_make_double (context, numeric_type, value)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-pointer context pointer-type value
+@deffnx {C procedure} scm_jit_context_make_pointer (context, pointer_type, value)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-null context pointer-type
+@deffnx {C procedure} scm_jit_context_null (context, pointer_type)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-string-literal context value
+@deffnx {C procedure} scm_jit_context_make_string_literal (context, value)
+@end deffn
+
+@node Vector expressions
+@subsubsection Vector expressions
+
+@deffn {Scheme procedure} jit-context-make-vector context location vector-type
+@deffnx {C procedure} scm_jit_context_make_vector (context, location, vector_type)
+@end deffn
+
+@node Unary operations
+@subsubsection Unary operations
+
+@deffn {Scheme procedure} jit-context-make-unary-op-minus context location result-type rvalue
+@deffnx {C procedure} scm_jit_context_make_unary_op_minus (context, location, result_type, rvalue)
+Build a negation operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-unary-op-bitwise-negate context location result-type rvalue
+@deffnx {C procedure} scm_jit_context_make_unary_op_bitwise_negate (context, location, result_type, rvalue)
+Build a bitwise negation operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-unary-op-logical-negate context location result-type rvalue
+@deffnx {C procedure} scm_jit_context_make_unary_op_logical_negate (context, location, result_type, rvalue)
+Build a logical negation operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-unary-op-abs context location result-type rvalue
+@deffnx {C procedure} scm_jit_context_make_unary_op_abs (context, location, result_type, rvalue)
+Build an absolute value operation.
+@end deffn
+
+@node Binary operations
+@subsubsection Binary operations
+
+@deffn {Scheme procedure} jit-context-make-binary-op-plus context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_plus (context, location, result_type, a, b)
+Build an addition operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-minus context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_minus (context, location, result_type, a, b)
+Build a subtraction operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-mult context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_mult (context, location, result_type, a, b)
+Build a multiplication operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-divide context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_divide (context, location, result_type, a, b)
+Build a quotient operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-modulo context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_modulo (context, location, result_type, a, b)
+Build a remainder operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-bitwise-and context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_bitwise_and (context, location, result_type, a, b)
+Build a bitwise and operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-bitwise-xor context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_bitwise_xor (context, location, result_type, a, b)
+Build a bitwise exclusive or operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-bitwise-or context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_bitwise_or (context, location, result_type, a, b)
+Build a bitwise inclusive or operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-logical-and context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_logical_and (context, location, result_type, a, b)
+Build a logical and operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-logical-or context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_logical_or (context, location, result_type, a, b)
+Build a logical or operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-lshift context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_lshift (context, location, result_type, a, b)
+Build a left shift operation.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-binary-op-rshift context location result-type a b
+@deffnx {C procedure} scm_jit_context_make_binary_op_rshift (context, location, result_type, a, b)
+Build a right shift operation.
+@end deffn
+
+@node Comparisons
+@subsubsection Comparisons
+
+@deffn {Scheme procedure} jit-context-make-comparison-eq context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_eq (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-comparison-ne context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_ne (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-comparison-lt context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_lt (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-comparison-le context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_le (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-comparison-gt context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_gt (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-comparison-ge context location a b
+@deffnx {C procedure} scm_jit_context_make_comparison_ge (context, location, a, b)
+Build a boolean rvalue out of the comparison of two other rvalues.
+@end deffn
+
+
+@node Function calls
+@subsubsection Function calls
+
+@deffn {Scheme procedure} jit-context-make-call context location function args
+@deffnx {C procedure} scm_jit_context_make_call (context, location, function, args)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-call-through-pointer (context location function-pointer args)
+@deffnx {C procedure} scm_jit_context_make_call_through_pointer (context, location function_pointer args)
+@end deffn
+
+@deffn {Scheme procedure} jit-rvalue-set-require-tail-call?! call require-tail-call?
+@deffnx {C procedure} scm_jit_rvalue_set_require_tail_call_p_x (call, require_tail_call_p)
+@end deffn
+
+@node Type coercion
+@subsubsection Type coercion
+
+@deffn {Scheme procedure} jit-context-make-cast context location rvalue type
+@deffnx {C procedure} scm_jit_context_make_cast (context, location, rvalue, type)
+@end deffn
+
+@node Lvalues
+@subsection Lvalues
+
+@deffn {Scheme procedure} jit-lvalue-address lvalue location
+@deffnx {C procedure} scm_jit_lvalue_address (lvalue, location)
+@end deffn
+
+@node Global variables
+@subsection Global variables
+
+@deffn {Scheme procedure} jit-context-make-global-exported context location type name
+@deffnx {C procedure} scm_jit_context_make_global_exported (context, location, type, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-global-internal context location type name
+@deffnx {C procedure} scm_jit_context_make_global_internal (context, location, type, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-global-imported context location type name
+@deffnx {C procedure} scm_jit_context_make_global_imported (context, location, type, name)
+@end deffn
+
+@node Structs
+@subsubsection Working with pointers, structs, and unions
+
+@deffn {Scheme procedure} jit-rvalue-dereference rvalue location
+@deffnx {C procedure} scm_jit_rvalue_dereference (rvalue, location)
+@end deffn
+
+@deffn {Scheme procedure} jit-lvalue-access-field lvalue location field
+@deffnx {C procedure} scm_jit_lvalue_access_field (lvalue, location, field)
+@end deffn
+
+@deffn {Scheme procedure} jit-rvalue-access-field rvalue location field
+@deffnx {C procedure} scm_jit_lvalue_access_field (rvalue, location, field)
+@end deffn
+
+@deffn {Scheme procedure} jit-rvalue-dereference-field pointer location field
+@deffnx {C procedure} scm_jit_rvalue_dereference_field (pointer, location, field)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-array-access context location pointer index
+@deffnx {C procedure} scm_jit_context_make_array_access (context, location, pointer, index)
+@end deffn
+
+@node Creating and using functions
+@section Creating and using functions
+
+@node Parameters
+@subsection Parameters
+
+@deffn {Scheme procedure} jit-context-make-param context location type name
+@deffnx {C procedure} scm_jit_context_make_param (context, location, type, name)
+@end deffn
+
+@node Functions
+@subsection Functions
+
+@deffn {Scheme procedure} jit-context-make-function-exported context location return-type name params variadic?
+@deffnx {C procedure} scm_jit_context_make_function_exported (context location return_type name params variadic_p)
+Create an exported function with the given name and parameters.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-function-internal context location return-type name params variadic?
+@deffnx {C procedure} scm_jit_context_make_function_internal (context location return_type name params variadic_p)
+Create an internal function with the given name and parameters.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-function-imported context location return-type name params variadic?
+@deffnx {C procedure} scm_jit_context_make_function_imported (context location return_type name params variadic_p)
+Create an imported function with the given name and parameters.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-function-always-inlined context location return-type name params variadic?
+@deffnx {C procedure} scm_jit_context_make_function_always_inlined (context location return_type name params variadic_p)
+Create an always inlined function with the given name and parameters.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-builtin-function context name
+@deffnx {C procedure} scm_jit_context_builtin_function (context, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-function-param function index
+@deffnx {C procedure} scm_context_function_param (function, index)
+@end deffn
+
+@deffn {Scheme procedure} jit-function-dump-to-dot function path
+@deffnx {C procedure} scm_function_dump_to_dot (function, path)
+@end deffn
+
+@deffn {Scheme procedure} jit-function-add-local! function location type name
+@deffnx {C procedure} scm_jit_function_add_local_x (function, location, type, name)
+@end deffn
+
+@node Blocks
+@subsection Blocks
+
+@deffn {Scheme procedure} jit-function-add-block! function name
+@deffnx {C procedure} scm_jit_function_add_block_x (function, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-function block
+@deffnx {C procedure} scm_jit_block_function (block)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-eval! block location rvalue
+@deffnx {C procedure} scm_jit_block_add_eval_x (block, location, rvalue)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_x (block, location, rvalue, lvalue)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-plus! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_plus_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-minus! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_minus_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-mult! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_mult_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-divide! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_divide_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-modulo! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_modulo_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-bitwise-and! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_bitwise_and_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-bitwise-xor! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_bitwise_xor_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-bitwise-or! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_bitwise_or_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-logical-and! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_logical_and_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-logical-or! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_logical_or_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-lshift! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_lshift_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-assignment-rshift! block location lvalue rvalue
+@deffnx {C procedure} scm_jit_block_add_assignment_rshift_x (block, location, lvalue, rvalue)
+Add evaluation of an rvalue, using the result to modify an lvalue.
+@end deffn
+
+@deffn {Scheme procedure} jit-block-add-comment! block location text
+@deffnx {C procedure} scm_jit_block_add_comment_x (block location text)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-end-with-conditional! block location boolean_value on_true on_false
+@deffnx {C procedure} scm_jit_block_end_with_condition_x (block, location, boolean_value, on_true, on_false)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-end-with-jump! block location target
+@deffnx {C procedure} scm_jit_block_end_with_jump_x (block, location, target)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-end-with-return! block location rvalue
+@deffnx {C procedure} scm_jit_block_end_with_return_x (block, location, rvalue)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-end-with-void-return! block location
+@deffnx {C procedure} scm_jit_block_end_with_void_return_x (block, location)
+@end deffn
+
+@deffn {Scheme procedure} jit-block-end-with-switch! block location expr default_block cases
+@deffnx {C procedure} scm_jit_block_end_with_switch_x (block, location, expr, default_block, cases)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-case context min-value max-value dest-block
+@deffnx {C procedure} scm_jit_context_make_case (context, min_value, max_value, dest_block)
+@end deffn
+
+@node Function pointers
+@section Function pointers
+
+@deffn {Scheme procedure} jit-function-address function location
+@deffnx {C procedure} scm_jit_function_address (function, location)
+@end deffn
+
+@deffn {Scheme procedure} jit-context-make-function-pointer-type context location return_type param_types variadic?
+@deffnx {C procedure} scm_jit_context_make_function_pointer_type (context, location, return_type, param_type, variadic_p)
+@end deffn
+
+@node Source locations
+@section Source locations
+
+@deffn {Scheme procedure} jit-context-make-location context filename line column
+@deffnx {C procedure} scm_jit_context_make_location (context, filename, line, column)
+@end deffn
+
+@node Faking it
+@subsection Faking it
+
+@node Compiling a context
+@section Compiling a context
+
+@node In-memory compilation
+@subsection In-memory compilation
+
+@deffn {Scheme procedure} jit-context-compile context
+@deffnx {C procedure} scm_jit_context_compile context
+@end deffn
+
+@deffn {Scheme procedure} jit-call-with-result context
+@end deffn
+
+@deffn {Scheme procedure} jit-result-code result function-name
+@deffnx {C procedure} scm_jit_result_code (result, function_name)
+@end deffn
+
+@deffn {Scheme procedure} jit-result-global result name
+@deffnx {C procedure} scm_jit_result_global (result, name)
+@end deffn
+
+@deffn {Scheme procedure} jit-result-release result
+@deffnx {C procedure} scm_jit_result_release (result)
+@end deffn
+
+@node Ahead-of-time compilation
+@subsection Ahead-of-time compilation
+
+@deffn {Scheme procedure} jit-context-compile-to-assembler context output-path
+@deffnx {C procedure} scm_jit_context_compile_to_assembler (context, output_path)
+Compile the compilation context to an assembler file.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-compile-to-object-file context output-path
+@deffnx {C procedure} scm_jit_context_compile_to_object_file (context, output_path)
+Compile the compilation context to an object file.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-compile-to-dynamic-library context output-path
+@deffnx {C procedure} scm_jit_context_compile_to_dynamic_library (context, output_path)
+Compile the compilation context to a dynamic library.
+@end deffn
+
+@deffn {Scheme procedure} jit-context-compile-to-executable context output-path
+@deffnx {C procedure} scm_jit_context_compile_to_executable (context, output_path)
+Compile the compilation context to an executable file.
+@end deffn
+
+@node Reporting bugs
+@chapter Reporting bugs
+
+@cindex bug reporting
+@cindex problems
+@cindex reporting bugs
+
+To report bugs, suggest enhancements or otherwise discuss
+gccjit-Guile, please send electronic mail to
+@email{gccjit-guile-bug@@nongnu.org}.
+
+@cindex checklist for bug reports
+For bug reports, please include enough information for the maintainers
+to reproduce the problem.  Generally speaking, that means:
+
+@itemize @bullet
+@item The version numbers of gccjit-Guile (which you can find by running
+      @w{@samp{cat .version}}) and any other program(s) or
+      manual(s) involved.
+@item Hardware and operating system names and versions.
+@item The contents of any input files necessary to reproduce the bug.
+@item The expected behavior and/or output.
+@item A description of the problem and samples of any erroneous output.
+@item Options you gave to @command{configure} other than specifying
+      installation directories.
+@item Anything else that you think would be helpful.
+@end itemize
+
+When in doubt whether something is needed or not, include it.  It's
+better to include too much than to leave out something important.
+
+@cindex patches, contributing
+Patches are welcome; if possible, please make them with @samp{@w{diff
+-c}} (@pxref{Top,, Overview, diff, Comparing and Merging Files}) and
+include @file{ChangeLog} entries (@pxref{Change Log,,, emacs, The GNU
+Emacs Manual}).  Please follow the existing coding style.
+
+@node GNU Free Documentation License
+@appendix GNU Free Documentation License
+
+@include fdl.texi
+
+@node Procedure index
+@unnumbered Procedure index
+
+@printindex fn
+
+@node Concept index
+@unnumbered Concept index
+
+@printindex cp
+
+@bye
